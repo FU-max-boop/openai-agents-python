@@ -252,6 +252,15 @@ def test_conversation_reconciliation_canonicalizes_message_response_defaults(
     assert _canonicalize(shorthand) == _canonicalize(normalized)
 
 
+def test_conversation_reconciliation_preserves_item_reference_identity() -> None:
+    first = {"type": "item_reference", "id": "item_A"}
+    second = {"type": "item_reference", "id": "item_B"}
+
+    assert _canonicalize(first) == first
+    assert _canonicalize(second) == second
+    assert _canonicalize(first) != _canonicalize(second)
+
+
 @pytest.mark.parametrize(
     "different",
     [

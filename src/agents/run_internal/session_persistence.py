@@ -42,6 +42,7 @@ from ..memory.session import _call_session_method, _get_session_wrapper
 from ..run_context import RunContextWrapper
 from ..run_state import RunState, _PendingSessionWrite
 from .items import (
+    _OPENAI_CONVERSATION_ITEM_TYPES_WITH_REQUIRED_ID,
     NestedHistoryOwnedItem,
     NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
@@ -830,9 +831,30 @@ async def resume_pending_session_write(
     def appended_digests(items: Sequence[TResponseInputItem]) -> list[str]:
         if not isinstance(session, OpenAIConversationsSession):
             return legacy_digests(items)
-        return legacy_digests(
-            [_canonicalize_openai_conversation_item_for_reconciliation(item) for item in items]
-        )
+        canonical_items = [
+            _canonicalize_openai_conversation_item_for_reconciliation(item) for item in items
+        ]
+        return [
+            hashlib.sha256(
+                _fingerprint_or_repr(item, ignore_ids_for_matching=False).encode("utf-8")
+            ).hexdigest()
+            for item in canonical_items
+        ]
+
+    def has_semantic_conversation_ids(items: Sequence[TResponseInputItem]) -> bool:
+        if not isinstance(session, OpenAIConversationsSession):
+            return False
+        for item in items:
+            canonical_item = _canonicalize_openai_conversation_item_for_reconciliation(item)
+            if not isinstance(canonical_item, dict):
+                continue
+            item_type = canonical_item.get("type")
+            if (
+                isinstance(item_type, str)
+                and item_type in _OPENAI_CONVERSATION_ITEM_TYPES_WITH_REQUIRED_ID
+            ) or "id" in canonical_item:
+                return True
+        return False
 
     pending_input = pending.get("pending_input")
 
@@ -894,21 +916,39 @@ async def resume_pending_session_write(
             append = True
         else:
             expected_length = len(before) + len(pending["items"])
-            tail = await _session_get_items(session, limit=expected_length, wrapper=wrapper)
-            observed = legacy_digests(tail)
-            committed = (
-                len(tail) == expected_length
-                and observed[: len(before)] == before
-                and appended_digests(tail[len(before) :]) == appended_digests(pending["items"])
+            before_was_complete = len(before) < len(pending["items"]) + 1
+            tail = await _session_get_items(
+                session,
+                limit=expected_length + 1 if before_was_complete else expected_length,
+                wrapper=wrapper,
             )
-            unchanged = observed[-len(before) :] == before if before else not observed
+            observed = legacy_digests(tail)
+            prefix_matches = len(tail) == expected_length and observed[: len(before)] == before
+            committed = prefix_matches and appended_digests(
+                tail[len(before) :]
+            ) == appended_digests(pending["items"])
+            unchanged = (
+                len(tail) == len(before) and observed == before
+                if before_was_complete
+                else observed[-len(before) :] == before
+            )
+            if not before_was_complete and (
+                (committed and has_semantic_conversation_ids(tail[: len(before)]))
+                or (unchanged and has_semantic_conversation_ids(tail[-len(before) :]))
+            ):
+                # Released checkpoints intentionally ignored Conversations item IDs. A saturated
+                # candidate containing required semantic-ID types therefore cannot prove that its
+                # prefix or suffix is the checkpointed history rather than another writer's data.
+                raise UserError(
+                    "Cannot reconcile the pending Session write: history changed or is ambiguous. "
+                    "Repair the original Session before resuming; do not rerun the completed tool."
+                )
             if committed:
                 # The initial read requests one item beyond the pending batch. Returning fewer
                 # proves that ``before`` covered the complete history, so an exact expected tail
                 # is authoritative even when duplicate content also matches ``unchanged``. A
                 # saturated window cannot distinguish a lost ACK from an older duplicate moving
                 # into view after a pre-commit failure, and must remain fail-closed.
-                before_was_complete = len(before) < len(pending["items"]) + 1
                 if unchanged and not before_was_complete:
                     raise UserError(
                         "Cannot reconcile the pending Session write: history changed or is "
@@ -1118,7 +1158,6 @@ def _canonicalize_openai_conversation_item_for_reconciliation(
         dict[str, Any],
         _sanitize_openai_conversation_item(normalized),
     )
-    clean.pop("id", None)
     clean.pop("created_by", None)
     if clean.get("status") == "completed":
         clean.pop("status", None)

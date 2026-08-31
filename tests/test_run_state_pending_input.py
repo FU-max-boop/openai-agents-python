@@ -1128,6 +1128,318 @@ async def test_conversations_normalized_reconciliation_rejects_history_drift(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run-streamed"])
+async def test_conversations_reconciliation_rejects_item_reference_id_drift(
+    streamed: bool,
+) -> None:
+    session = _NormalizingOpenAIConversationsSession()
+    model, agent, state, _calls = await _make_after_turn_state()
+    item_reference = cast(
+        TResponseInputItem,
+        {"type": "item_reference", "id": "item_A"},
+    )
+    state.add_input([copy.deepcopy(item_reference)])
+    model.enqueue([get_text_message("Must not run")])
+    model_calls_before = len(model.calls)
+    session.failure = "after"
+
+    with pytest.raises(RuntimeError, match="normalized Conversations append failed"):
+        await Runner.run(
+            agent,
+            state,
+            session=session,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+
+    assert session.items == [item_reference]
+    await session.add_items([cast(TResponseInputItem, {"type": "item_reference", "id": "item_B"})])
+    history_before_retry = copy.deepcopy(session.items)
+    state = await RunState.from_json(agent, state.to_json())
+
+    with pytest.raises(UserError, match="history changed or is ambiguous"):
+        await _resume_pending_input_state(agent, state, session, streamed=streamed)
+
+    assert session.items == history_before_retry
+    assert len(model.calls) == model_calls_before
+    assert state._pending_session_write is not None
+    assert state.pending_input == [item_reference]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run-streamed"])
+async def test_conversations_reconciliation_rejects_legacy_id_collision(
+    streamed: bool,
+) -> None:
+    session = _NormalizingOpenAIConversationsSession()
+    existing_reference = cast(
+        TResponseInputItem,
+        {"type": "item_reference", "id": "item_X"},
+    )
+    pending_reference = cast(
+        TResponseInputItem,
+        {"type": "item_reference", "id": "item_A"},
+    )
+    await session.add_items([copy.deepcopy(existing_reference)])
+    model, agent, state, _calls = await _make_after_turn_state()
+    state.add_input([copy.deepcopy(pending_reference)])
+    model.enqueue([get_text_message("Must not run")])
+    model_calls_before = len(model.calls)
+    session.failure = "before"
+
+    with pytest.raises(RuntimeError, match="normalized Conversations append failed"):
+        await Runner.run(
+            agent,
+            state,
+            session=session,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+
+    assert session.items == [existing_reference]
+    await session.add_items([cast(TResponseInputItem, {"type": "item_reference", "id": "item_B"})])
+    history_before_retry = copy.deepcopy(session.items)
+    state = await RunState.from_json(agent, state.to_json())
+
+    with pytest.raises(UserError, match="history changed or is ambiguous"):
+        await _resume_pending_input_state(agent, state, session, streamed=streamed)
+
+    assert session.items == history_before_retry
+    assert len(model.calls) == model_calls_before
+    assert state._pending_session_write is not None
+    assert state.pending_input == [pending_reference]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run-streamed"])
+async def test_conversations_reconciliation_rejects_complete_history_growth(
+    streamed: bool,
+) -> None:
+    session = _NormalizingOpenAIConversationsSession()
+    existing_references = [
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_X"}),
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_Y"}),
+    ]
+    pending_items = [
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_A"}),
+        cast(TResponseInputItem, {"role": "user", "content": "pending"}),
+    ]
+    await session.add_items(copy.deepcopy(existing_references))
+    model, agent, state, _calls = await _make_after_turn_state()
+    state.add_input(copy.deepcopy(pending_items))
+    model.enqueue([get_text_message("Must not run")])
+    model_calls_before = len(model.calls)
+    session.failure = "before"
+
+    with pytest.raises(RuntimeError, match="normalized Conversations append failed"):
+        await Runner.run(
+            agent,
+            state,
+            session=session,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+
+    assert session.items == existing_references
+    await session.add_items([cast(TResponseInputItem, {"type": "item_reference", "id": "item_Z"})])
+    history_before_retry = copy.deepcopy(session.items)
+    state = await RunState.from_json(agent, state.to_json())
+
+    with pytest.raises(UserError, match="history changed or is ambiguous"):
+        await _resume_pending_input_state(agent, state, session, streamed=streamed)
+
+    assert session.items == history_before_retry
+    assert len(model.calls) == model_calls_before
+    assert state._pending_session_write is not None
+    assert state.pending_input == pending_items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run-streamed"])
+async def test_conversations_reconciliation_rejects_capped_complete_history_growth(
+    streamed: bool,
+) -> None:
+    session = _NormalizingOpenAIConversationsSession()
+    existing_reference = cast(
+        TResponseInputItem,
+        {"type": "item_reference", "id": "item_X"},
+    )
+    pending_reference = cast(
+        TResponseInputItem,
+        {"type": "item_reference", "id": "item_A"},
+    )
+    await session.add_items([copy.deepcopy(existing_reference)])
+    model, agent, state, _calls = await _make_after_turn_state()
+    state.add_input([copy.deepcopy(pending_reference)])
+    model.enqueue([get_text_message("Must not run")])
+    model_calls_before = len(model.calls)
+    session.failure = "before"
+
+    with pytest.raises(RuntimeError, match="normalized Conversations append failed"):
+        await Runner.run(
+            agent,
+            state,
+            session=session,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+
+    assert session.items == [existing_reference]
+    await session.add_items(
+        [
+            cast(TResponseInputItem, {"type": "item_reference", "id": "item_Z"}),
+            copy.deepcopy(pending_reference),
+        ]
+    )
+    history_before_retry = copy.deepcopy(session.items)
+    state = await RunState.from_json(agent, state.to_json())
+
+    with pytest.raises(UserError, match="history changed or is ambiguous"):
+        await _resume_pending_input_state(agent, state, session, streamed=streamed)
+
+    assert session.items == history_before_retry
+    assert len(model.calls) == model_calls_before
+    assert state._pending_session_write is not None
+    assert state.pending_input == [pending_reference]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run-streamed"])
+@pytest.mark.parametrize("rotated_ids", ["present", "missing"])
+async def test_conversations_reconciliation_rejects_saturated_semantic_id_rotation(
+    streamed: bool,
+    rotated_ids: Literal["present", "missing"],
+) -> None:
+    session = _NormalizingOpenAIConversationsSession()
+    anchor = cast(TResponseInputItem, {"role": "user", "content": "anchor"})
+    existing_items = [
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_X"}),
+        copy.deepcopy(anchor),
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_Y"}),
+    ]
+    pending_items = [
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_A"}),
+        cast(TResponseInputItem, {"role": "user", "content": "pending"}),
+    ]
+    await session.add_items(copy.deepcopy(existing_items))
+    existing_history = copy.deepcopy(session.items)
+    model, agent, state, _calls = await _make_after_turn_state()
+    state.add_input(copy.deepcopy(pending_items))
+    model.enqueue([get_text_message("Must not run")])
+    model_calls_before = len(model.calls)
+    session.failure = "before"
+
+    with pytest.raises(RuntimeError, match="normalized Conversations append failed"):
+        await Runner.run(
+            agent,
+            state,
+            session=session,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+
+    assert session.items == existing_history
+    await session.add_items(
+        [
+            cast(
+                TResponseInputItem,
+                {
+                    "type": "item_reference",
+                    **({"id": "item_B"} if rotated_ids == "present" else {}),
+                },
+            ),
+            copy.deepcopy(anchor),
+            cast(
+                TResponseInputItem,
+                {
+                    "type": "item_reference",
+                    **({"id": "item_C"} if rotated_ids == "present" else {}),
+                },
+            ),
+        ]
+    )
+    history_before_retry = copy.deepcopy(session.items)
+    state = await RunState.from_json(agent, state.to_json())
+
+    with pytest.raises(UserError, match="history changed or is ambiguous"):
+        await _resume_pending_input_state(agent, state, session, streamed=streamed)
+
+    assert session.items == history_before_retry
+    assert len(model.calls) == model_calls_before
+    assert state._pending_session_write is not None
+    assert state.pending_input == pending_items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before", "after"], ids=["atomic-failure", "lost-ack"])
+@pytest.mark.parametrize(
+    "failing_streamed",
+    [False, True],
+    ids=["run-then-run-streamed", "run-streamed-then-run"],
+)
+async def test_conversations_reconciliation_rejects_saturated_committed_rotation(
+    failure: Literal["before", "after"],
+    failing_streamed: bool,
+) -> None:
+    session = _NormalizingOpenAIConversationsSession()
+    anchor = cast(TResponseInputItem, {"role": "user", "content": "anchor"})
+    existing_items = [
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_X"}),
+        copy.deepcopy(anchor),
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_Y"}),
+    ]
+    pending_items = [
+        cast(TResponseInputItem, {"type": "item_reference", "id": "item_A"}),
+        cast(TResponseInputItem, {"role": "user", "content": "pending"}),
+    ]
+    await session.add_items(copy.deepcopy(existing_items))
+    model, agent, state, _calls = await _make_after_turn_state()
+    state.add_input(copy.deepcopy(pending_items))
+    model.enqueue([get_text_message("Must not run")])
+    model_calls_before = len(model.calls)
+    session.failure = failure
+
+    if failing_streamed:
+        failed_result = Runner.run_streamed(
+            agent,
+            state,
+            session=session,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        with pytest.raises(RuntimeError, match="normalized Conversations append failed"):
+            async for _event in failed_result.stream_events():
+                pass
+        state = failed_result.to_state()
+    else:
+        with pytest.raises(RuntimeError, match="normalized Conversations append failed"):
+            await Runner.run(
+                agent,
+                state,
+                session=session,
+                run_config=RunConfig(tracing_disabled=True),
+            )
+
+    await session.add_items(
+        [
+            cast(TResponseInputItem, {"type": "item_reference", "id": "item_Z"}),
+            copy.deepcopy(anchor),
+            cast(TResponseInputItem, {"type": "item_reference", "id": "item_W"}),
+            *copy.deepcopy(pending_items),
+        ]
+    )
+    history_before_retry = copy.deepcopy(session.items)
+    state = await RunState.from_json(agent, state.to_json())
+
+    with pytest.raises(UserError, match="history changed or is ambiguous"):
+        await _resume_pending_input_state(
+            agent,
+            state,
+            session,
+            streamed=not failing_streamed,
+        )
+
+    assert session.items == history_before_retry
+    assert len(model.calls) == model_calls_before
+    assert state._pending_session_write is not None
+    assert state.pending_input == pending_items
+
+
+@pytest.mark.asyncio
 async def test_conversations_legacy_checkpoint_reconciles_normalized_tail() -> None:
     session = _NormalizingOpenAIConversationsSession()
     existing = cast(TResponseInputItem, {"role": "user", "content": "before"})
